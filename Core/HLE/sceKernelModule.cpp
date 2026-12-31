@@ -1151,6 +1151,7 @@ static void RedirectLoadExecVSHExport(const FuncSymbolExport &func) {
 		u32 nid;
 	} redirects[] = {
 		{ 0x120, 0xD8320A28 },  // sceKernelLoadExecVSHDisc
+		{ 0x123, 0xF9CFCF2F },  // PSN games on the memory stick
 		{ 0x141, 0xD940C83C },  // sceKernelLoadExecVSHMs2
 		{ 0x143, 0x00745486 },  // sceKernelLoadExecVSHMs4 (PS1 games before 6.00)
 		{ 0x144, 0x7CABED9B },  // sceKernelLoadExecVSHMs5 (PS1 games from 6.00)
@@ -2945,10 +2946,15 @@ static bool __KernelLoadExecFromPtr(MIPSState * mips, const u8 *data, size_t siz
 		memcpy(param_argp, hostArgs->data(), param.args);
 	} else if (param.args > 0) {
 		u32 argpAddr = param.argp;
-		param_argp = new u8[param.args];
-		Memory::Memcpy(param_argp, argpAddr, param.args, "KernelLoadParam");
+		if (Memory::IsValidRange(argpAddr, param.args)) {
+			param_argp = new u8[param.args];
+			Memory::Memcpy(param_argp, argpAddr, param.args, "KernelLoadParam");
+		} else {
+			ERROR_LOG(Log::Loader, "LoadExec: Bad args %08x, size %08x", argpAddr, (u32)param.args);
+			param.args = 0;
+		}
 	}
-	if (param.keyp != 0) {
+	if (param.keyp != 0 && Memory::IsValidNullTerminatedString(param.keyp)) {
 		u32 keyAddr = param.keyp;
 		size_t keylen = strlen(Memory::GetCharPointer(keyAddr)) + 1;
 		param_key = new u8[keylen];
@@ -3166,14 +3172,19 @@ static bool RebootFromVSHInto(const std::string &filename) {
 	};
 
 	const Path disc = __UmdGetPath();
+	// These run from their own image, not from the disc in the drive.
+	const auto bootMemstickImage = [&disc](const Path &image) {
+		BootRequest request;
+		request.fileToStart = image;
+		request.launchedFromVSH = VSHLaunch{ PSP_CoreParameter().fileToStart, g_vshmainArgs, disc };
+		PSP_RequestBoot(request);
+	};
+
 	const Path listedImage = pspFileSystem.GetDiscImage(filename);
 	Path hostPath;
 	if (!listedImage.empty()) {
 		// A disc image that we put in the game list, see DiscImageMemstickFileSystem.
-		BootRequest request;
-		request.fileToStart = listedImage;
-		request.launchedFromVSH = VSHLaunch{ PSP_CoreParameter().fileToStart, g_vshmainArgs, disc };
-		PSP_RequestBoot(request);
+		bootMemstickImage(listedImage);
 		return true;
 	} else if (filename == "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN" || filename == "disc0:/PSP_GAME/SYSDIR/BOOT.BIN") {
 		if (isExecutable("disc0:/PSP_GAME/SYSDIR/EBOOT.BIN") || isExecutable("disc0:/PSP_GAME/SYSDIR/BOOT.BIN")) {
@@ -3186,10 +3197,7 @@ static bool RebootFromVSHInto(const std::string &filename) {
 		if (!File::Exists(hostPath)) {
 			return false;
 		}
-		BootRequest request;
-		request.fileToStart = hostPath;
-		request.launchedFromVSH = VSHLaunch{ PSP_CoreParameter().fileToStart, g_vshmainArgs };
-		PSP_RequestBoot(request);
+		bootMemstickImage(hostPath);
 		return true;
 	} else if (startsWith(filename, "ms0:/PSP/GAME") && endsWithNoCase(filename, "/EBOOT.PBP")) {
 		hostPath = GetSysDirectory(DIRECTORY_MEMSTICK_ROOT) / filename.substr(strlen("ms0:/"));
@@ -3197,8 +3205,15 @@ static bool RebootFromVSHInto(const std::string &filename) {
 			WARN_LOG(Log::sceModule, "No %s for %s, starting it in place", hostPath.c_str(), filename.c_str());
 			return false;
 		}
+		std::unique_ptr<FileLoader> loader(ConstructFileLoader(hostPath));
+		std::string errorString;
+		const bool isPSNGame = Identify_File(loader.get(), &errorString) == IdentifiedFileType::PSP_ISO_NP;
 		// Boot the game's folder, like the game browser does, so Recents gets the folder.
 		hostPath = hostPath.NavigateUp();
+		if (isPSNGame) {
+			bootMemstickImage(hostPath);
+			return true;
+		}
 	}
 	if (hostPath.empty()) {
 		return false;
@@ -3216,6 +3231,9 @@ static bool RebootFromVSHInto(const std::string &filename) {
 }
 
 int sceKernelLoadExec(MIPSState *mips, const char *filename, u32 paramPtr) {
+	if (!filename) {
+		return hleLogError(Log::Loader, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "null filename");
+	}
 	std::string exec_filename = filename;
 	PSPFileInfo info = pspFileSystem.GetFileInfo(exec_filename);
 
@@ -3511,7 +3529,10 @@ u32 sceKernelLoadModule(MIPSState *mips, const char *name, u32 flags, u32 option
 	}
 	const SceKernelLMOption *lmoption = 0;
 	if (optionAddr) {
-		lmoption = (const SceKernelLMOption *)Memory::GetPointerOrException(optionAddr);
+		if (!Memory::IsValidRange(optionAddr, sizeof(SceKernelLMOption))) {
+			return hleLogError(Log::Loader, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad option");
+		}
+		lmoption = (const SceKernelLMOption *)Memory::GetPointerUnchecked(optionAddr);
 		if (lmoption->position < PSP_SMEM_Low || lmoption->position > PSP_SMEM_HighAligned) {
 			ERROR_LOG_REPORT(Log::Loader, "sceKernelLoadModule(%s): invalid position (%i)", name, (int)lmoption->position);
 			return hleDelayResult(SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCKTYPE, "module loaded", 500);
@@ -4441,6 +4462,9 @@ u32 __KernelFindModuleByName(const char *name) {
 
 u32 sceKernelFindModuleByName(const char *name)
 {
+	if (!name) {
+		return hleLogError(Log::sceModule, 0, "null name");
+	}
 	u32 error;
 	for (SceUID moduleId : loadedModules) {
 		PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
@@ -4478,7 +4502,10 @@ static u32 sceKernelLoadModuleByID(u32 id, u32 flags, u32 lmoptionPtr) {
 	}
 	const SceKernelLMOption *lmoption = 0;
 	if (lmoptionPtr) {
-		lmoption = (const SceKernelLMOption *)Memory::GetPointerOrException(lmoptionPtr);
+		if (!Memory::IsValidRange(lmoptionPtr, sizeof(SceKernelLMOption))) {
+			return hleLogError(Log::Loader, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad option");
+		}
+		lmoption = (const SceKernelLMOption *)Memory::GetPointerUnchecked(lmoptionPtr);
 		WARN_LOG(Log::Loader, "sceKernelLoadModuleByID: unsupported options size=%08x, flags=%08x, pos=%d, access=%d, data=%d, text=%d", lmoption->size, lmoption->flags, lmoption->position, lmoption->access, lmoption->mpiddata, lmoption->mpidtext);
 	}
 	u32 pos = (u32)pspFileSystem.SeekFile(handle, 0, FILEMOVE_CURRENT);
@@ -4595,7 +4622,10 @@ SceUID sceKernelLoadModuleBufferUsbWlan(u32 size, u32 bufPtr, u32 flags, u32 lmo
 	}
 	const SceKernelLMOption *lmoption = 0;
 	if (lmoptionPtr) {
-		lmoption = (const SceKernelLMOption *)Memory::GetPointerOrException(lmoptionPtr);
+		if (!Memory::IsValidRange(lmoptionPtr, sizeof(SceKernelLMOption))) {
+			return hleLogError(Log::Loader, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad option");
+		}
+		lmoption = (const SceKernelLMOption *)Memory::GetPointerUnchecked(lmoptionPtr);
 		WARN_LOG(Log::Loader, "sceKernelLoadModuleBufferUsbWlan: unsupported options size=%08x, flags=%08x, pos=%d, access=%d, data=%d, text=%d", lmoption->size, lmoption->flags, lmoption->position, lmoption->access, lmoption->mpiddata, lmoption->mpidtext);
 	}
 	std::string error_string;

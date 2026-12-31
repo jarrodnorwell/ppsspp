@@ -113,6 +113,7 @@
 
 #include "Core/CmdLine.h"
 #include "Core/System.h"
+#include "Core/TiltEventProcessor.h"
 #include "Common/Data/Collections/Hashmaps.h"
 #include "Core/Util/BlockAllocator.h"
 #include "Core/Debugger/Breakpoints.h"
@@ -641,6 +642,18 @@ bool TestUtf8() {
 	EXPECT_TRUE(AnyEmojiInString("\xE2\x98\x80\xEF\xB8\x8F", 6));  // sun + U+FE0F
 	EXPECT_FALSE(AnyEmojiInString("\xE2\x98\x80 sun", 7));
 	EXPECT_FALSE(AnyEmojiInString("\xF0\xA0\x80\x80", 4));  // CJK extension B
+
+	// Search ignores case in Latin, Greek and Cyrillic text.
+	static const uint32_t casePairs[][2] = {
+		{ 'A', 'a' }, { 0xFF21, 'a' }, { 0xC9, 0xE9 }, { 0x141, 0x142 }, { 0x17D, 0x17E }, { 0x1EC6, 0x1EC7 },
+		{ 0x130, 'i' }, { 'I', 0x131 },  // Turkish dotted I and dotless i
+		{ 0x388, 0x3AD }, { 0x3A3, 0x3C3 }, { 0x3A3, 0x3C2 },  // Greek, with both small sigmas
+		{ 0x401, 0x451 }, { 0x42F, 0x44F },  // Cyrillic
+	};
+	for (const auto &pair : casePairs) {
+		EXPECT_TRUE(NormalizeForSearch(CodepointToUTF8(pair[0])) == NormalizeForSearch(CodepointToUTF8(pair[1])));
+	}
+	EXPECT_FALSE(NormalizeForSearch("\xC3\x97") == NormalizeForSearch("\xC3\xB7"));  // multiplication and division signs
 
 	return true;
 }
@@ -5660,6 +5673,103 @@ static bool TestRenameReplace() {
 	return true;
 }
 
+// Tilts a device in landscape around the X axis, by an angle in radians. Returns the resulting stick Y.
+static float TiltAndReadStickY(float angle) {
+	const float g = 9.81f;
+	TiltEventProcessor::ProcessTilt(true, 0.0f, g * cosf(angle), 0.0f, g * sinf(angle), false, false, 1.0f, 1.0f);
+	float x, y;
+	__CtrlPeekAnalog(CTRL_STICK_LEFT, &x, &y);
+	return y;
+}
+
+static bool TestTiltHold() {
+	const int savedType = g_Config.iTiltInputType;
+	const bool savedEnabled = g_Config.bTiltInputEnabled;
+	const bool savedOnlyWhileHeld = g_Config.bTiltOnlyWhileHeld;
+	const float savedDeadzone = g_Config.fTiltAnalogDeadzoneRadius;
+	const float savedInverseDeadzone = g_Config.fTiltInverseDeadzone;
+
+	auto run = []() -> bool {
+		// The stick is stored in 8 bits, so the center isn't exactly 0.
+		const float center = 0.01f;
+
+		g_Config.iTiltInputType = TILT_ANALOG;
+		g_Config.bTiltInputEnabled = false;
+		g_Config.bTiltOnlyWhileHeld = true;
+		g_Config.fTiltAnalogDeadzoneRadius = 0.0f;
+		g_Config.fTiltInverseDeadzone = 0.0f;
+		TiltEventProcessor::ResetTiltEvents();
+
+		// A hold does nothing when tilt is disabled.
+		TiltEventProcessor::SetTiltHold(true);
+		TiltAndReadStickY(0.8f);
+		EXPECT_TRUE(fabsf(TiltAndReadStickY(1.0f)) < center);
+		TiltEventProcessor::SetTiltHold(false);
+
+		// Enabled but not held, only the preview moves.
+		g_Config.bTiltInputEnabled = true;
+		TiltEventProcessor::RecenterHold();
+		EXPECT_TRUE(fabsf(TiltAndReadStickY(0.8f)) < center);
+		EXPECT_TRUE(fabsf(TiltEventProcessor::rawTiltAnalogY) < center);
+		EXPECT_TRUE(fabsf(TiltAndReadStickY(1.0f)) < center);
+		EXPECT_TRUE(TiltEventProcessor::rawTiltAnalogY > 0.5f);
+
+		// The first angle in the hold is the center, and releasing centers the stick.
+		TiltEventProcessor::SetTiltHold(true);
+		EXPECT_TRUE(fabsf(TiltAndReadStickY(0.8f)) < center);
+		EXPECT_TRUE(TiltAndReadStickY(1.0f) > 0.5f);
+		EXPECT_TRUE(TiltAndReadStickY(0.6f) < -0.5f);
+		TiltEventProcessor::SetTiltHold(false);
+		EXPECT_TRUE(fabsf(TiltAndReadStickY(1.0f)) < center);
+
+		// The next hold gets a new center. A repeated press doesn't.
+		TiltEventProcessor::SetTiltHold(true);
+		EXPECT_TRUE(fabsf(TiltAndReadStickY(0.2f)) < center);
+		TiltEventProcessor::SetTiltHold(true);
+		EXPECT_TRUE(TiltAndReadStickY(0.4f) > 0.5f);
+		TiltEventProcessor::SetTiltHold(false);
+
+		// Across the point where the angle wraps around.
+		TiltEventProcessor::SetTiltHold(true);
+		EXPECT_TRUE(fabsf(TiltAndReadStickY(3.1f)) < center);
+		const float y = TiltAndReadStickY(-3.1f);
+		EXPECT_TRUE(y > 0.1f && y < 0.5f);
+		TiltEventProcessor::SetTiltHold(false);
+
+		// With tilt always on, the configured calibration is back after the hold.
+		g_Config.bTiltOnlyWhileHeld = false;
+		EXPECT_TRUE(TiltAndReadStickY(0.2f) > 0.5f);
+		TiltEventProcessor::SetTiltHold(true);
+		EXPECT_TRUE(fabsf(TiltAndReadStickY(0.2f)) < center);
+		TiltEventProcessor::SetTiltHold(false);
+		EXPECT_TRUE(TiltAndReadStickY(0.2f) > 0.5f);
+		g_Config.bTiltOnlyWhileHeld = true;
+		TiltEventProcessor::ResetTiltEvents();
+
+		// Releasing lets go of the buttons tilt pressed, but not of others.
+		g_Config.iTiltInputType = TILT_DPAD;
+		__CtrlUpdateButtons(CTRL_LEFT, 0);
+		TiltEventProcessor::SetTiltHold(true);
+		TiltAndReadStickY(0.0f);
+		TiltAndReadStickY(0.5f);
+		EXPECT_EQ_HEX(__CtrlPeekButtons(), (u32)(CTRL_LEFT | CTRL_UP));
+		TiltEventProcessor::SetTiltHold(false);
+		EXPECT_EQ_HEX(__CtrlPeekButtons(), (u32)CTRL_LEFT);
+		return true;
+	};
+	const bool result = run();
+
+	TiltEventProcessor::SetTiltHold(false);
+	TiltEventProcessor::ResetTiltEvents();
+	__CtrlUpdateButtons(0, CTRL_LEFT);
+	g_Config.iTiltInputType = savedType;
+	g_Config.bTiltInputEnabled = savedEnabled;
+	g_Config.bTiltOnlyWhileHeld = savedOnlyWhileHeld;
+	g_Config.fTiltAnalogDeadzoneRadius = savedDeadzone;
+	g_Config.fTiltInverseDeadzone = savedInverseDeadzone;
+	return result;
+}
+
 TestItem availableTests[] = {
 #if PPSSPP_ARCH(ARM64) || PPSSPP_ARCH(AMD64) || PPSSPP_ARCH(X86)
 	TEST_ITEM(Arm64Emitter),
@@ -5795,6 +5905,7 @@ TestItem availableTests[] = {
 	TEST_ITEM(DualShockReports),
 #endif
 	TEST_ITEM(RenameReplace),
+	TEST_ITEM(TiltHold),
 };
 
 int main(int argc, const char *argv[]) {

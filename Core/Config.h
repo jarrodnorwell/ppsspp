@@ -212,6 +212,7 @@ public:
 	bool bDumpAudio;
 	bool bSaveLoadResetsAVdumping;
 	bool bShowSaveLoadIndicator;
+	bool bShowPowerSavingWarning;  // Only Android tells us about power saving so far.
 	bool bEnableLogging;
 	bool bEnableFileLogging;
 	int iLogOutputTypes;  // enum class LogOutput
@@ -525,6 +526,7 @@ public:
 	// 0 - no tilt, 1 - analog stick, 2 - D-Pad, 3 - Action Buttons (Tri, Cross, Square, Circle)
 	int iTiltInputType;
 	bool bTiltInputEnabled;
+	bool bTiltOnlyWhileHeld;  // Tilt only reaches the game while VIRTKEY_TILT_HOLD is held.
 	bool bTiltUseGyro;
 
 	// The four tabs (including Remote last). Values from GameBrowserViewMode.
@@ -640,6 +642,7 @@ public:
 	std::string sMACAddress;
 	// The Fuse ID of the PSP a game patch was installed on (12 hex digits), to decrypt it with.
 	std::string sFuseID;
+	bool bRtcActualSystemClock; // offer actual host time through sceRtc HLE APIs, requires compat.ini white listing under the same name
 
 	int iLanguage;
 	int iTimeFormat;
@@ -714,6 +717,7 @@ public:
 	int iChatButtonPosition;
 	int iChatScreenPosition;
 	bool bChatTimestamps;
+	bool bCloseChatAfterSend;
 
 	bool bEnableQuickChat;
 	std::string sQuickChat[5];
